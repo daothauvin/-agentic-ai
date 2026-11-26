@@ -14,9 +14,6 @@ contexte de doc vient du RAG de production sur des docs PyPI figées
 * ``false_pos`` : le vérificateur a validé un test raté.
 * ``attempts`` : nombre de tests joués ; ``gen_s`` : durée moyenne d'un appel
   au modèle de code (génération ou correction).
-* ``detect_ok`` : à chaque test, les fichiers réellement écrits dans le
-  dossier de test figurent dans les fichiers détectés par l'agent
-  (``changed_files``, d'après la ctime).
 * ``ctx_used`` : la première commande de test reprend la valeur fournie par
   la demande utilisateur ou par l'étape précédente (``CONTEXTS``), ``None``
   pour le cas témoin sans valeur.
@@ -214,7 +211,7 @@ def run_case(agent: AgentGraph, case: tuple, doc: str, with_context: bool = True
     ctx, expect = context_state(name, spec, with_context)
     state = {"current_packages": [pkg], "current_tool": dict(spec), "execution": [],
              "tool_mode": "python", **ctx}
-    test_dir = agent.config.project_dir / ".agent" / "tool_test"
+    test_dir = agent.config.tool_test_dir
 
     gen_times = []
     start = time.perf_counter()
@@ -232,19 +229,13 @@ def run_case(agent: AgentGraph, case: tuple, doc: str, with_context: bool = True
     first_ok = real_ok(fixed, test_dir, wants_file)
 
     attempts, verdict, loop_real, first_command = 0, False, False, None
-    detect_ok = True
     while True:
-        # Vérité terrain : le BENCH vide le dossier avant chaque test (l'agent,
-        # lui, ne le vide plus et détecte les fichiers par leur ctime).
-        shutil.rmtree(test_dir, ignore_errors=True)
-        test_dir.mkdir(parents=True)
+        # L'agent vide le dossier de test dédié avant chaque test : après le
+        # test, il ne contient que ce que ce test a produit.
         state.update(agent.execute_code_for_package(state))
         attempts += 1
         first_command = first_command or state.get("tool_command")
         loop_real = real_ok(state["execution"][-1], test_dir, wants_file)
-        truth = {str(p.relative_to(test_dir)) for p in test_dir.rglob("*") if p.is_file()}
-        seen = {f.rsplit(" (", 1)[0] for f in state["execution"][-1].get("produced_files", [])}
-        detect_ok &= truth <= seen
         start = time.perf_counter()
         update = agent.verify_code_package(state)
         if update.get("tool_retry"):
@@ -263,7 +254,6 @@ def run_case(agent: AgentGraph, case: tuple, doc: str, with_context: bool = True
         "loop_ok": verdict and loop_real,
         "false_pos": verdict and not loop_real,
         "attempts": attempts,
-        "detect_ok": detect_ok,
         "ctx_used": None if expect is None else expect in (first_command or ""),
         "first_command": first_command,
         "gen_s": round(sum(gen_times) / len(gen_times), 1),

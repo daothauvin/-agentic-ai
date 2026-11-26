@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 from langgraph.graph import END, START, StateGraph
 from .config import AgentConfig
-from .execution import changed_files, compact, run_command, start_change_marker
+from .execution import compact, run_command
 from .toolsearch import ToolSearchService, pypi_name_from_url
 from .package_registry import PackageRecord, PackageRegistry, VerifiedUsage
 from .package_advisor import PackageAdvisor
@@ -505,12 +505,13 @@ class AgentGraph:
             command = f"python3 {shlex_quote(str(path))} {arguments}".strip()
 
         logger.info("Commande de test proposée (%s): %s", mode, command)
-        # Le test tourne dans un dossier à part (ses fichiers ne se mélangent pas
-        # aux sorties de la vraie tâche), sans le vider : les fichiers produits
-        # sont ceux dont la ctime est postérieure au marqueur posé juste avant.
-        test_dir = self.config.project_dir / ".agent" / "tool_test"
-        test_dir.mkdir(parents=True, exist_ok=True)
-        marker = start_change_marker(self.config.project_dir / ".agent" / "tool_test.marker")
+        # Le test tourne dans un dossier dédié (pas le dossier de travail), vidé
+        # avant chaque test : ses fichiers sont temporaires, et un fichier d'un
+        # test précédent ne peut faire « réussir » ni ce test ni la vraie tâche.
+        test_dir = self.config.tool_test_dir
+        shutil.rmtree(test_dir, ignore_errors=True)
+        test_dir.mkdir(parents=True)
+        logger.debug("Dossier de test de l'outil (vidé): %s", test_dir)
         test_result = run_command(
             command,
             test_dir,
@@ -525,14 +526,12 @@ class AgentGraph:
         if test_result["ok"] and not test_result["stdout"].strip():
             logger.warning("Test de l'outil sans sortie (stdout vide) : rien à vérifier")
 
-        # Fichiers créés ou modifiés par le test, où qu'ils soient : un fait que
-        # le vérificateur ne peut pas deviner depuis stdout (« test.jpg » affiché
-        # ≠ fichier écrit). Un fichier laissé par un test précédent et non
-        # réécrit n'y figure pas.
+        # Fichiers produits par le test (le dossier était vide) : un fait que le
+        # vérificateur ne peut pas deviner depuis stdout (« test.jpg » affiché
+        # ≠ fichier écrit).
         test_result["produced_files"] = [
-            f"{f['path']} ({f['size']} octets)"
-            for f in changed_files(marker, self.config.project_dir, test_dir,
-                                   sandbox=self.config.sandbox)
+            f"{p.relative_to(test_dir)} ({p.stat().st_size} octets)"
+            for p in sorted(test_dir.rglob("*")) if p.is_file()
         ]
         logger.debug("Fichiers produits par le test: %s", test_result["produced_files"])
 

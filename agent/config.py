@@ -83,6 +83,16 @@ class AgentConfig:
         return self.workspace_root / f"projet_{self.ai_id}"
 
     @property
+    def tool_test_dir(self) -> Path:
+        """Dossier dédié aux tests des outils générés, vidé avant chaque test.
+
+        Séparé du dossier de travail : les fichiers produits par un test sont
+        temporaires et ne doivent pas se mêler aux sorties de la vraie tâche.
+        """
+
+        return self.project_dir / ".agent" / "tool_test"
+
+    @property
     def sandbox(self) -> DockerSandbox | None:
         """Retourne le bac à sable Docker du projet, ou None sans ``--docker``."""
 
