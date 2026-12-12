@@ -7,15 +7,18 @@ import shutil
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from langgraph.graph import END, START, StateGraph
 from .config import AgentConfig
+from .events import NODE_LABELS, describe_result, describe_update
+from .interaction import EditError, Review, RunControl, build_review, parse_edit
 from .execution import compact, run_command
 from .toolsearch import ToolSearchService, pypi_name_from_url
 from .package_registry import PackageRecord, PackageRegistry, VerifiedUsage
 from .package_advisor import PackageAdvisor
 from .rag import BgeM3Embedder
 from .llm import LocalLLM
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.sqlite import SqliteSaver
 import re
 from langchain_core.runnables import RunnableConfig
@@ -69,6 +72,13 @@ MERMAID_ARCHITECTURE = """graph TD
 """
 
 
+# Types Pydantic stockés dans l'état et donc dans les checkpoints.
+CHECKPOINT_TYPES = [
+    ("agent.models", name)
+    for name in ("Package", "PackageUse", "PackageInstall", "GeneratedTool", "GeneratedSpeTool")
+]
+
+
 class AgentGraph:
     """Implémente les nœuds métier et le StateGraph de l'agent."""
 
@@ -88,6 +98,8 @@ class AgentGraph:
         self.advisor = PackageAdvisor(self.llm, self.prompts, self.packages, config)
         self.package_analyzer = ToolSearchService(self)
         self.graph = self._build_graph()
+        # État final de la dernière exécution (voir run()).
+        self.last_state: dict[str, Any] = {}
 
         # Récupération des checkpoints désactivée pour l'instant.
         # graph_config: RunnableConfig = {
@@ -286,11 +298,27 @@ class AgentGraph:
 
     
     def search_tools(self, state: AgentState):
-        """Cherche les outils necessaire pour la tâche"""
-        # step 1
-        tool_spec = self.package_analyzer.identify_required_tool(state)
+        """Cherche les paquets nécessaires à la tâche.
 
-        packages = self.package_analyzer.search_packages(tool_spec)
+        Si l'utilisateur a modifié une recherche précédente
+        (``search_override``), l'outil et les requêtes imposés sont repris
+        tels quels au lieu d'être générés par le LLM.
+
+        Args:
+            state: État courant.
+
+        Returns:
+            Mise à jour ``current_tool``, ``current_packages``,
+            ``search_queries`` et ``tool_searches``.
+        """
+
+        override = state.get("search_override") or {}
+        if override:
+            logger.info("Recherche imposée par l'utilisateur: %s", override)
+        tool_spec = override.get("tool_spec") or self.package_analyzer.identify_required_tool(state)
+        queries = override.get("queries") or self.package_analyzer.build_package_search_queries(tool_spec)
+
+        packages = self.package_analyzer.search_packages(tool_spec, queries)
 
         # LIMITE TEMPORAIRE : n'analyser que les N premiers packages PyPI.
         limit = self.config.max_packages_analyzed
@@ -311,6 +339,8 @@ class AgentGraph:
                 "current_tool": tool_spec,
                 "current_packages": [],
                 "tool_searches": searches,
+                "search_queries": queries,
+                "search_override": None,
                 "fatal_error": "Aucun package trouvé pour l'outil requis.",
             }
 
@@ -318,6 +348,8 @@ class AgentGraph:
             "current_tool": tool_spec,
             "current_packages": packages,
             "tool_searches": searches,
+            "search_queries": queries,
+            "search_override": None,
         }
 
     def analysis_package(self, state: AgentState):
@@ -368,6 +400,7 @@ class AgentGraph:
             "installed_package": True,
             "tool_mode": mode,
             "tool_command": None,
+            "tool_code": None,
             "tool_attempts": 0,
             "tool_success": None,
             "tool_retry": False,
@@ -429,7 +462,8 @@ class AgentGraph:
         )
         path.write_text(code, encoding="utf-8")
         logger.info("Outil écrit: %s", path)
-        return {"tool_mode": "python", "tool_attempts": 0, "tool_command": None, "execution": []}
+        return {"tool_mode": "python", "tool_attempts": 0, "tool_command": None,
+                "tool_code": code, "execution": []}
 
     def execute_code_for_package(self, state: AgentState):
         """Teste le paquet : exécute l'outil Python généré, ou la commande du paquet.
@@ -473,7 +507,14 @@ class AgentGraph:
                 logger.debug("Commande CLI corrigée rejouée: %s", command)
         else:
             path = self._tool_path(tool_spec)
-            code = path.read_text(encoding="utf-8")
+            code = state.get("tool_code")
+            if code:
+                # Le code de l'état fait foi : après un retour en arrière (code
+                # modifié par l'utilisateur), le fichier peut être d'une autre branche.
+                path.write_text(code, encoding="utf-8")
+                logger.debug("Outil réécrit depuis l'état: %s", path)
+            else:
+                code = path.read_text(encoding="utf-8")
             system_prompt = self.prompts.load("tool_tester")
             names = positional_arguments(code)
             if names == []:
@@ -615,6 +656,7 @@ class AgentGraph:
             else:
                 self._tool_path(tool_spec).write_text(fix, encoding="utf-8")
                 update["tool_command"] = None
+                update["tool_code"] = fix
             return update
 
         logger.warning("Paquet abandonné après %d tentative(s): %s", attempts, analysed_package.url)
@@ -796,6 +838,7 @@ class AgentGraph:
             "tool_success": None,
             "tool_retry": False,
             "tool_command": None,
+            "tool_code": None,
             "tool_attempts": 0,
             "execution": [],
         }
@@ -1147,6 +1190,10 @@ class AgentGraph:
         # À l'initialisation de AgentGraph
         self._checkpointer_context = SqliteSaver.from_conn_string(str(db_path))
         self.checkpointer = self._checkpointer_context.__enter__()
+        # Les paquets candidats (modèles Pydantic) sont dans l'état : on les
+        # autorise explicitement à la désérialisation (relue lors d'un retour en
+        # arrière), sinon LangGraph avertit puis, à terme, refuse.
+        self.checkpointer.serde = JsonPlusSerializer(allowed_msgpack_modules=CHECKPOINT_TYPES)
         
 
         return builder.compile(checkpointer=self.checkpointer)
@@ -1160,8 +1207,42 @@ class AgentGraph:
 
         return path
 
-    def run(self, request: str, checkpoint_id: str | None = None) -> int:
-        """Initialise l'état et exécute le graphe pour une demande."""
+    def run(
+        self,
+        request: str,
+        checkpoint_id: str | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        control: RunControl | None = None,
+        edit: tuple[Review, dict[str, Any]] | None = None,
+    ) -> int:
+        """Initialise l'état et exécute le graphe pour une demande.
+
+        Le graphe est parcouru en streaming : après chaque nœud, ``on_event``
+        reçoit un résumé lisible de l'étape (voir ``agent/events.py``), et à
+        la fin un événement ``result``. L'état final est gardé dans
+        ``self.last_state``.
+
+        Avec ``control`` (mode client interactif), les étapes modifiables
+        portent une revue (``review``) que l'utilisateur peut modifier
+        pendant que l'agent continue. Une modification est appliquée entre
+        deux nœuds : embranchement du checkpoint de l'étape modifiée, puis
+        reprise depuis ce point (événement ``edit_applied``, nouvelle
+        ``branch``). À la fin du graphe, l'agent attend que les revues encore
+        ouvertes soient terminées avant d'envoyer le résultat.
+
+        Args:
+            request: Demande de l'utilisateur.
+            checkpoint_id: Checkpoint à reprendre (la demande est alors ignorée).
+            on_event: Rappel appelé avec chaque événement (mode serveur).
+            control: Boîte aux lettres des modifications du client (ou ``None``).
+            edit: Modification d'une étape d'une demande déjà terminée
+                (``(revue, valeurs)``, voir ``prepare_edit``) : l'agent repart
+                de cette étape au lieu de démarrer une nouvelle demande.
+
+        Returns:
+            0 en cas de succès, 1 en cas d'échec, 2 si le checkpoint est
+            introuvable, 3 si la modification ``edit`` n'a pas pu être appliquée.
+        """
 
         self.config.project_dir.mkdir(parents=True, exist_ok=True)
         architecture = self.export_graph_source()
@@ -1172,7 +1253,9 @@ class AgentGraph:
         logger.info("Modèle       : %s", self.config.model)
         logger.info("Modèle code  : %s", self.config.code_model or self.config.model)
         logger.info("Architecture : %s", architecture)
-        logger.info("Demande      : %s", request)
+        logger.info("Demande      : %s", request if edit is None else
+                    f"(reprise après modification de la revue {edit[0].id})")
+        logger.info("Interactif   : %s", control is not None)
 
         initial_state: AgentState = {
             "request": request,
@@ -1183,14 +1266,15 @@ class AgentGraph:
             "generated_tools": [],
             "final_success": False,
             "fatal_error": None,
+            "search_override": None,
+            "tool_code": None,
         }
 
-        graph_config: RunnableConfig = {
-                    "configurable": {
-                        "thread_id": str(self.config.ai_id),
-                    }
-                }
-        if checkpoint_id:
+        thread_config: RunnableConfig = {"configurable": {"thread_id": str(self.config.ai_id)}}
+        graph_config: RunnableConfig = {"configurable": dict(thread_config["configurable"])}
+        if edit is not None:
+            graph_input = None
+        elif checkpoint_id:
             # Reprise : on rejoue le graphe à partir de l'état sauvegardé.
             graph_config["configurable"]["checkpoint_id"] = checkpoint_id
             snapshot = self.graph.get_state(graph_config)
@@ -1198,20 +1282,268 @@ class AgentGraph:
                 logger.error("Checkpoint introuvable: %s", checkpoint_id)
                 return 2
             logger.info("Reprise du checkpoint %s -> %s", checkpoint_id, snapshot.next)
-            final_state = self.graph.invoke(None, graph_config)
+            graph_input: AgentState | None = None
         else:
-            final_state = self.graph.invoke(initial_state, graph_config)
+            graph_input = initial_state
+
+        final_state: dict[str, Any] = {}
+        branch = 0
+        if control is not None:
+            control.close_all()  # Revues des demandes précédentes : plus d'attente.
+        if edit is not None:
+            # Demande déjà terminée : on repart directement de l'étape modifiée.
+            applied = self._apply_edit(edit, branch + 1, on_event, control)
+            if applied is None:
+                return 3
+            graph_config, branch = applied, branch + 1
+        while True:
+            final_state, next_edit = self._stream_branch(
+                graph_input, graph_config, branch, on_event, control, final_state,
+            )
+            if next_edit is None and control is not None:
+                # Graphe terminé : l'utilisateur lit ou modifie peut-être encore une étape.
+                next_edit = self._next_edit(control, on_event, wait=True)
+            if next_edit is None:
+                break
+            applied = self._apply_edit(next_edit, branch + 1, on_event, control)
+            graph_input = None
+            if applied is None:  # Checkpoint illisible : on reprend où on en était.
+                graph_config = {"configurable": dict(thread_config["configurable"])}
+                continue
+            graph_config, branch = applied, branch + 1
+        self.last_state = final_state
 
         if final_state.get("final_success"):
             logger.info("[SUCCÈS] Toutes les tâches ont été terminées.")
-            return 0
+            code = 0
+        else:
+            logger.error(
+                "[ÉCHEC] %s",
+                final_state.get("fatal_error")
+                or "La demande n'a pas pu être terminée.",
+            )
+            code = 1
+        self._emit(on_event, describe_result(code, final_state))
+        return code
 
-        logger.error(
-            "[ÉCHEC] %s",
-            final_state.get("fatal_error")
-            or "La demande n'a pas pu être terminée.",
+    def prepare_edit(self, control: RunControl, review_id: str, text: str) -> tuple[Review, dict[str, Any]]:
+        """Relit la modification d'une étape d'une demande terminée.
+
+        Args:
+            control: Boîte aux lettres de la session (revues connues).
+            review_id: Revue modifiée.
+            text: Texte modifié.
+
+        Returns:
+            ``(revue, valeurs)`` à passer à ``run(edit=...)``.
+
+        Raises:
+            EditError: Revue inconnue ou texte invalide.
+        """
+
+        review = control.get(review_id)
+        if review is None:
+            raise EditError("étape inconnue.")
+        values = parse_edit(review, text)
+        logger.debug("Modification %s (demande terminée) -> %s", review_id, preview(values, 2000))
+        return review, values
+
+    def _apply_edit(
+        self,
+        edit: tuple[Review, dict[str, Any]],
+        branch: int,
+        on_event: Callable[[dict[str, Any]], None] | None,
+        control: RunControl | None,
+    ) -> RunnableConfig | None:
+        """Crée l'embranchement du checkpoint de l'étape modifiée.
+
+        Args:
+            edit: ``(revue, valeurs)`` de la modification.
+            branch: Numéro de la nouvelle branche.
+            on_event: Rappel des événements.
+            control: Boîte aux lettres des modifications (ou ``None``).
+
+        Returns:
+            Config du nouveau checkpoint d'où repartir, ou ``None`` si la
+            modification n'a pas pu être appliquée (``edit_rejected`` envoyé).
+        """
+
+        review, values = edit
+        try:
+            config = self.graph.update_state(review.config, values, as_node=review.as_node)
+        except Exception as exc:
+            logger.exception("Modification %s non appliquée : %s", review.id, exc)
+            self._emit(on_event, {"type": "edit_rejected", "review_id": review.id,
+                                  "message": f"impossible de repartir de cette étape ({exc})."})
+            if control is not None:
+                control.reopen(review.id)
+            return None
+        if control is not None:
+            # Les revues encore ouvertes appartiennent à la branche abandonnée.
+            control.close_all()
+        logger.info("Modification %s (%s) appliquée : reprise depuis %s, branche %d, checkpoint %s",
+                    review.id, review.kind, review.node, branch,
+                    config["configurable"].get("checkpoint_id"))
+        self._emit(on_event, {
+            "type": "edit_applied",
+            "review_id": review.id,
+            "branch": branch,
+            "label": NODE_LABELS.get(review.node, review.node),
+            "checkpoint": config["configurable"].get("checkpoint_id"),
+        })
+        return config
+
+    def _stream_branch(
+        self,
+        graph_input: AgentState | None,
+        graph_config: RunnableConfig,
+        branch: int,
+        on_event: Callable[[dict[str, Any]], None] | None,
+        control: RunControl | None,
+        final_state: dict[str, Any],
+    ) -> tuple[dict[str, Any], tuple[Review, dict[str, Any]] | None]:
+        """Exécute le graphe jusqu'à la fin ou jusqu'à une modification du client.
+
+        Chaque nœud est annoncé quand son checkpoint est créé (LangGraph émet
+        ``updates`` puis ``checkpoints``) : l'événement connaît ainsi le
+        checkpoint d'avant et d'après le nœud. Entre deux nœuds, le graphe
+        est suspendu (générateur) : on y lit les modifications sans bloquer.
+
+        Args:
+            graph_input: État initial, ou ``None`` pour reprendre un checkpoint.
+            graph_config: Config LangGraph (thread et checkpoint éventuel).
+            branch: Numéro de la branche d'exécution (ajouté aux événements).
+            on_event: Rappel des événements.
+            control: Boîte aux lettres des modifications (ou ``None``).
+            final_state: Dernier état connu.
+
+        Returns:
+            ``(état final, modification)`` : la modification ``(revue,
+            valeurs)`` qui a interrompu la branche, ou ``None`` si le graphe
+            est allé au bout.
+        """
+
+        logger.debug("Branche %d : départ de %s", branch, graph_config["configurable"].get("checkpoint_id"))
+        pending: list[tuple[str, dict[str, Any] | None]] = []
+        stream = self.graph.stream(
+            graph_input, graph_config, stream_mode=["updates", "values", "checkpoints"]
         )
-        return 1
+        try:
+            for mode, chunk in stream:
+                if mode == "values":
+                    final_state = chunk
+                elif mode == "updates":
+                    pending.extend((node, update) for node, update in chunk.items()
+                                   if not node.startswith("__"))
+                elif mode == "checkpoints":
+                    for node, update in pending:
+                        self._announce(node, update, chunk, branch, on_event, control)
+                    pending = []
+                    if control is not None:
+                        edit = self._next_edit(control, on_event, wait=False)
+                        if edit is not None:
+                            logger.info("Branche %d interrompue entre deux nœuds par la revue %s",
+                                        branch, edit[0].id)
+                            return final_state, edit
+            for node, update in pending:  # Sécurité : nœud sans checkpoint.
+                self._emit(on_event, dict(describe_update(node, update), branch=branch))
+        finally:
+            stream.close()
+        return final_state, None
+
+    def _announce(
+        self,
+        node: str,
+        update: dict[str, Any] | None,
+        checkpoint: dict[str, Any],
+        branch: int,
+        on_event: Callable[[dict[str, Any]], None] | None,
+        control: RunControl | None,
+    ) -> None:
+        """Envoie l'événement d'un nœud, avec sa revue s'il est modifiable.
+
+        Args:
+            node: Nœud exécuté.
+            update: Mise à jour renvoyée par le nœud.
+            checkpoint: Événement ``checkpoints`` créé après le nœud.
+            branch: Branche d'exécution.
+            on_event: Rappel des événements.
+            control: Boîte aux lettres des modifications (ou ``None``).
+        """
+
+        event = describe_update(node, update)
+        event["branch"] = branch
+        event["checkpoint"] = checkpoint["config"]["configurable"].get("checkpoint_id")
+        if control is not None:
+            try:
+                review = build_review(
+                    control.new_id(), node, update, checkpoint.get("values") or {},
+                    checkpoint["config"], checkpoint.get("parent_config"), branch,
+                )
+            except Exception:  # Une revue ratée ne doit pas arrêter l'agent.
+                logger.warning("Revue du nœud %s impossible", node, exc_info=True)
+                review = None
+            if review is not None:
+                control.register(review)
+                event["review"] = review.public()
+        self._emit(on_event, event)
+
+    def _next_edit(
+        self,
+        control: RunControl,
+        on_event: Callable[[dict[str, Any]], None] | None,
+        wait: bool,
+    ) -> tuple[Review, dict[str, Any]] | None:
+        """Lit la prochaine modification valide du client.
+
+        Une modification invalide est refusée (événement ``edit_rejected``)
+        et sa revue reste ouverte : le client peut corriger son texte.
+
+        Args:
+            control: Boîte aux lettres des modifications.
+            on_event: Rappel des événements.
+            wait: Attendre tant qu'une revue est ouverte (fin du graphe).
+
+        Returns:
+            ``(revue, valeurs à appliquer)`` ou ``None``.
+        """
+
+        while True:
+            item = control.wait() if wait else control.poll()
+            if item is None:
+                return None
+            review, text = item
+            try:
+                values = parse_edit(review, text)
+            except EditError as exc:
+                logger.warning("Modification %s refusée : %s", review.id, exc)
+                logger.debug("Texte refusé:\n%s", text)
+                control.reopen(review.id)
+                self._emit(on_event, {"type": "edit_rejected", "review_id": review.id,
+                                      "message": str(exc)})
+                continue
+            logger.debug("Modification %s -> %s", review.id, preview(values, 2000))
+            return review, values
+
+    @staticmethod
+    def _emit(
+        on_event: Callable[[dict[str, Any]], None] | None,
+        event: dict[str, Any],
+    ) -> None:
+        """Transmet un événement au rappel sans jamais interrompre le graphe.
+
+        Args:
+            on_event: Rappel du serveur (ou ``None`` en mode CLI).
+            event: Événement à transmettre.
+        """
+
+        logger.debug("Événement %s: %s", event.get("type"), preview(event, 1000))
+        if on_event is None:
+            return
+        try:
+            on_event(event)
+        except Exception:  # Le client a pu se déconnecter : on continue.
+            logger.warning("Événement non transmis au client", exc_info=True)
 
 def strip_code_fences(text: str) -> str:
     """Retire les blocs ```...``` qu'ajoute parfois le LLM autour d'une commande/code.

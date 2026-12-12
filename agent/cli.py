@@ -20,9 +20,27 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("request", nargs="?", help="Demande à exécuter.")
     parser.add_argument("--id", type=int, default=None, help="Identifiant de l'IA.")
-    parser.add_argument( "--reset", action="store_true", help="Réinitialisation de l'IA avant utilisation." )
     parser.add_argument( "--savegraph", nargs="?", const="graph.png", default=None, help="Sauvegarde le graphe dans un fichier. Nom du fichier optionnel." )
+    parser.add_argument(
+        "--checkpoint",
+        default=None,
+        help="Reprend l'exécution depuis ce checkpoint_id (thread = --id). La demande est alors ignorée.",
+    )
+    add_agent_arguments(parser, default_log_level=os.getenv("AI_LOG_LEVEL", "INFO"))
+    return parser
 
+
+def add_agent_arguments(
+    parser: argparse.ArgumentParser, default_log_level: str = "INFO"
+) -> None:
+    """Ajoute les options communes au CLI et au serveur (modèle, workspace, Docker…).
+
+    Args:
+        parser: Parser à compléter.
+        default_log_level: Niveau de log console par défaut.
+    """
+
+    parser.add_argument( "--reset", action="store_true", help="Réinitialisation de l'IA avant utilisation." )
     parser.add_argument(
         "--model",
         default=os.getenv("OLLAMA_MODEL", "qwen2.5:3b"),
@@ -56,12 +74,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument(
-        "--checkpoint",
-        default=None,
-        help="Reprend l'exécution depuis ce checkpoint_id (thread = --id). La demande est alors ignorée.",
-    )
-
-    parser.add_argument(
         "--docker",
         action="store_true",
         default=os.getenv("AI_DOCKER", "").lower() in ("1", "true", "yes"),
@@ -76,12 +88,78 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser.add_argument(
         "--log-level",
-        default=os.getenv("AI_LOG_LEVEL", "INFO"),
+        default=default_log_level,
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
         help="Niveau de log console (le fichier de log est toujours en DEBUG).",
     )
 
-    return parser
+
+def build_config(args: argparse.Namespace, ai_id: int) -> AgentConfig:
+    """Construit la configuration de l'agent à partir des options parsées.
+
+    Args:
+        args: Options issues de ``add_agent_arguments``.
+        ai_id: Identifiant de l'IA (workspace ``projet_<id>``).
+
+    Returns:
+        Configuration immuable de l'agent.
+    """
+
+    return AgentConfig(
+        ollama_url=args.ollama_url,
+        model=args.model,
+        code_model=args.code_model,
+        ai_id=ai_id,
+        workspace_root=Path(args.workspace).expanduser().resolve(),
+        command_timeout=args.timeout,
+        prompts_dir=Path(args.prompts_dir).expanduser().resolve(),
+        docker=args.docker,
+        docker_image=args.docker_image,
+    )
+
+
+def start_logging(config: AgentConfig, level: str) -> Path:
+    """Configure les logs du projet et affiche les chemins des fichiers.
+
+    Args:
+        config: Configuration de l'agent.
+        level: Niveau de log console.
+
+    Returns:
+        Chemin du fichier de log complet (DEBUG).
+    """
+
+    log_file = setup_logging(config.project_dir / ".agent" / "logs", level)
+    logger.info("Logs complets (DEBUG) : %s", log_file)
+    logger.info("Logs RAG (DEBUG) : %s", log_file.with_name(log_file.name.replace("run_", "rag_", 1)))
+    return log_file
+
+
+def create_agent(config: AgentConfig, reset: bool = False) -> AgentGraph:
+    """Prépare le bac à sable éventuel puis instancie le graphe de l'agent.
+
+    Args:
+        config: Configuration de l'agent.
+        reset: Supprime outils, paquets (et conteneur Docker) avant de démarrer.
+
+    Returns:
+        Agent prêt à exécuter des demandes.
+
+    Raises:
+        SandboxError: Si le conteneur Docker ne peut pas être préparé.
+    """
+
+    sandbox = config.sandbox
+    if sandbox is not None:
+        if reset:
+            sandbox.reset()
+        sandbox.ensure()
+
+    model = AgentGraph(config)
+    if reset:
+        model.tools.reset()
+        model.packages.reset()
+    return model
 
 
 def main() -> int:
@@ -106,33 +184,11 @@ def main() -> int:
         print("Demande vide.")
         return 2
 
-    config = AgentConfig(
-        ollama_url=args.ollama_url,
-        model=args.model,
-        code_model=args.code_model,
-        ai_id=ai_id,
-        workspace_root=Path(args.workspace).expanduser().resolve(),
-        command_timeout=args.timeout,
-        prompts_dir=Path(args.prompts_dir).expanduser().resolve(),
-        docker=args.docker,
-        docker_image=args.docker_image,
-    )
-
-    log_file = setup_logging(config.project_dir / ".agent" / "logs", args.log_level)
-    logger.info("Logs complets (DEBUG) : %s", log_file)
-    logger.info("Logs RAG (DEBUG) : %s", log_file.with_name(log_file.name.replace("run_", "rag_", 1)))
+    config = build_config(args, ai_id)
+    start_logging(config, args.log_level)
 
     try:
-        sandbox = config.sandbox
-        if sandbox is not None:
-            if args.reset:
-                sandbox.reset()
-            sandbox.ensure()
-
-        model = AgentGraph(config)
-        if args.reset:
-            model.tools.reset()
-            model.packages.reset()
+        model = create_agent(config, args.reset)
 
         if args.savegraph:
             img = model.graph.get_graph().draw_mermaid_png()

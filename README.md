@@ -27,6 +27,8 @@ Agent Linux autonome expérimental basé sur **LangChain**, **LangGraph** et **O
   - [2. Ollama](#2-ollama)
   - [3. SearXNG (obligatoire)](#3-searxng-obligatoire)
 - [Utilisation](#utilisation)
+  - [Mode serveur / client](#mode-serveur--client)
+  - [Modifier les étapes depuis le client](#modifier-les-étapes-depuis-le-client)
 - [Evaluation](#evaluation)
   - [Lire les métriques](#lire-les-métriques)
   - [Bench de la recherche de packages (Phoenix)](#bench-de-la-recherche-de-packages-phoenix)
@@ -222,9 +224,16 @@ graph TD
 ### Structure du code
 
 ```text
-main.py                  Point d'entrée
+main.py                  Point d'entrée (une demande, tout dans le même terminal)
+server.py                Point d'entrée du serveur (modèle chargé, debug complet)
+client.py                Point d'entrée du client utilisateur (conversation)
 agent/
   cli.py                 Arguments CLI, configuration du logging, lancement
+  server.py              Serveur TCP : exécute les demandes, relaie le déroulement aux clients
+  client.py              Client : envoie les demandes, affiche étapes, commandes et résultats
+  protocol.py            Protocole serveur/client (JSON, un message par ligne)
+  events.py              Résumés lisibles des nœuds du graphe envoyés au client
+  interaction.py         Étapes modifiables par le client (texte, relecture, retour en arrière)
   config.py              AgentConfig (modèle, workspace, limites)
   graph.py               Nœuds et construction du StateGraph LangGraph
   toolsearch.py          Recherche, analyse et installation de packages
@@ -330,6 +339,65 @@ Paramètres :
 ```
 
 Codes de retour : `0` succès, `1` échec de la demande, `2` argument invalide, `4` exception, `5` erreur Docker, `130` interruption (Ctrl+C).
+
+### Mode serveur / client
+
+Le modèle tourne dans un **serveur** ; l'utilisateur lui parle depuis un **client** dans un autre terminal.
+
+Terminal 1 — serveur (charge l'agent une fois, affiche tout le debug) :
+
+```bash
+source .venv/bin/activate && python server.py --id 1 --workspace /tmp/ev_test
+```
+
+Terminal 2 — client (conversation) :
+
+```bash
+source .venv/bin/activate && python client.py
+```
+
+- **Serveur** : console en `DEBUG` par défaut (`--log-level` pour changer, ou `AI_SERVER_LOG_LEVEL`), mêmes options que `main.py` (`--model`, `--code-model`, `--docker`, `--reset`, …) plus `--host` / `--port` (défaut `127.0.0.1:8765`, ou `AI_SERVER_HOST` / `AI_SERVER_PORT`). Une seule demande s'exécute à la fois ; un second client attend (`busy`). Arrêt : Ctrl+C ou `kill` (SIGTERM).
+- **Client** : chaque saisie est une demande. Il affiche les étapes du graphe au fil de l'eau (plan, tâche choisie, commandes prévues, commandes exécutées avec stdout/stderr, recherche et test d'outils, évaluation, résolution) puis le résultat final avec la sortie de chaque tâche réussie. Les sorties de commandes sont limitées à 15 lignes (le détail est dans le log serveur).
+  - **Test d'un outil** : le client affiche la commande de test et un résumé de la cause probable de l'échec (`Échec : le code appelle une fonction du paquet avec de mauvais arguments (…)`, module manquant, erreur HTTP, délai dépassé, arguments de test incorrects…), ou le nombre de fichiers produits en cas de succès. L'erreur brute (stdout/stderr complets) reste dans le terminal et le log du serveur (`RÉSULTAT DU TEST`).
+  - Les logs du serveur (dont les warnings SearXNG et les erreurs d'installation) restent côté serveur ; `/verbose` (ou `--verbose`) les affiche aussi dans le client ;
+  - `/etapes` : liste les étapes numérotées de la session (`✎` = modifiable) ;
+  - `/m <N>` (ou `/modifier <N>`, sans numéro : choix dans la liste) : modifie l'étape `N`, même après la fin de la demande ;
+  - `/reprendre <checkpoint_id>` : reprend une exécution depuis un checkpoint ;
+  - `/aide`, `/quitter` (ou Ctrl+D).
+  - Demande unique : `python client.py "affiche la date du jour"` (code retour `0` succès, `1` échec, `3` serveur injoignable).
+- Si le client se déconnecte en cours de route, la demande continue sur le serveur (visible dans son terminal et son log).
+- Les demandes successives partagent le thread LangGraph `--id` (comme des lancements successifs de `main.py`).
+
+### Modifier les étapes depuis le client
+
+Depuis le client, l'utilisateur peut corriger l'agent pendant qu'il travaille. Les étapes suivantes sont modifiables :
+
+| Étape | Nœud | Ce qu'on modifie | Reprise depuis |
+|---|---|---|---|
+| Planification | `plan`, `resolve_failure` | modifier, ajouter ou supprimer des tâches (bloc `[id] titre` + `entrée:` / `sortie:` / `après:`, `[] titre` pour une nouvelle tâche) | la sélection de la première tâche |
+| Commandes d'une tâche | `prepare_task` | commandes shell (séparées par `---`) et `attendu:` (`IMPOSSIBLE` déclenche une recherche de paquet) | l'exécution des commandes |
+| Code généré | `construct_code_for_package`, `verify_code_package` (correction) | script Python de l'outil | le test de l'outil |
+| Commande de test d'un paquet CLI | `execute_code_for_package`, `verify_code_package` | commande shell | le test de l'outil |
+| Recherche de paquets | `search_tools` | requêtes (une par ligne : modifier, ajouter, supprimer) | la recherche, avec ces requêtes au lieu de celles du LLM |
+
+**Côté utilisateur** : les étapes affichées sont **numérotées** pour toute la session (`[12] ▸ Préparation de la tâche ✎`) ; `✎` marque une étape modifiable. **N'importe quelle étape modifiable déjà passée peut être modifiée, à tout moment** :
+- **pendant une demande** : touche `m`. Le client liste les étapes modifiables (les 15 dernières) et demande le numéro ; Entrée vide choisit l'étape qui vient de s'afficher, `a` annule ;
+- **après la fin de la demande** : `/m <N>` à l'invite `vous >`. Le serveur relance l'agent depuis l'étape `N` (embranchement de son checkpoint) et le client affiche la suite comme une demande ;
+- une étape d'une demande précédente, ou d'une branche abandonnée, reste modifiable : l'agent repart de son checkpoint.
+
+Juste après une étape modifiable, le client affiche `✎ [m] modifier … (ou une autre étape) · [Entrée] continuer` (le temps restant n'est pas affiché). Le code généré est affiché avant (40 premières lignes).
+- Sans action, l'étape est acceptée au bout de 5 s (`--delay`, ou `AI_CLIENT_DELAY` ; `0` ou `--no-interact` désactivent l'interaction). Pendant le compte à rebours, les étapes ordinaires continuent de s'afficher au-dessus.
+- `m` (ou `e`) **met en pause le compte à rebours et l'affichage des étapes suivantes**, demande le numéro de l'étape (Entrée = celle-ci), et ouvre le texte dans l'éditeur (`--editor`, sinon `$VISUAL`, `$EDITOR`, `nano`, `vim`, `vi` ; sans éditeur, saisie dans le terminal terminée par une ligne `.`). Enregistrer et quitter envoie la modification. Si le texte n'a pas changé, l'affichage reprend là où il était.
+- Un texte invalide (dépendance inconnue ou circulaire, Python invalide, plus aucune commande…) est refusé avec la raison, et le client propose de le corriger.
+- L'interaction n'est active que si l'entrée et la sortie du client sont un terminal (Linux/macOS).
+
+**Côté agent** : l'interaction **ne met jamais l'agent en pause**. Il continue pendant que l'utilisateur lit ou modifie une étape.
+- Chaque étape est rattachée à son checkpoint LangGraph (mode de stream `checkpoints`). Une modification est lue entre deux nœuds, donc à la fin du nœud en cours. L'agent crée alors un embranchement du checkpoint de l'étape modifiée avec `graph.update_state(config, valeurs, as_node=…)` et **repart de ce point**. Tout ce qui a été fait après l'étape est abandonné : c'est une nouvelle *branche*. Le client ignore les étapes de l'ancienne branche qu'il n'avait pas encore affichées.
+- Pour que le retour en arrière soit exact, le code de l'outil (`tool_code`) et les requêtes (`search_queries`, `search_override`) sont dans l'état du graphe, donc dans les checkpoints. Le fichier de l'outil est réécrit depuis l'état avant chaque test. Les effets hors du workspace (paquets installés, fichiers produits) ne sont pas annulés.
+- Si le graphe se termine alors qu'une étape est encore ouverte côté client (compte à rebours ou édition en cours), le résultat n'est envoyé qu'une fois l'étape fermée (attente maximale 30 min). Une modification arrivée à ce moment-là relance l'agent depuis l'étape modifiée.
+- Le serveur garde les revues de toutes les demandes du client (un `RunControl` par connexion) : une modification reçue hors demande (`/m N`) lance une nouvelle exécution, `AgentGraph.run(edit=…)`, qui part directement du checkpoint modifié (événement `edit_applied`, branche 1, puis les étapes et le `result`). Les revues sont perdues à la déconnexion du client ou au redémarrage du serveur.
+- Protocole (voir `agent/protocol.py`) : la demande porte `"interactive": true`. Chaque événement `node` porte sa `branch` et, s'il est modifiable, une `review`. Le client répond `review_done`, `edit` (texte modifié) ou `edit_cancel`. Le serveur répond `edit_applied` (nouvelle branche) ou `edit_rejected`.
+- Les checkpoints autorisent explicitement les modèles Pydantic de l'état (`Package`…) à la désérialisation (`allowed_msgpack_modules`), relue lors d'un retour en arrière.
 
 ## Evaluation
 
@@ -580,7 +648,9 @@ Résultats (`qwen2.5:3b` pour tout l'agent, sortie texte et doc brute pour toute
 
 ## Logs et suivi des performances
 
-- **Console** : niveau `INFO` (modifiable avec `--log-level`).
+- **Console** : niveau `INFO` (modifiable avec `--log-level`) ; `DEBUG` par défaut pour `server.py`.
+- **Client** (`client.py`) : tous les messages échangés avec le serveur dans `logs/client_<date>.log` (`--log-dir` pour changer), chemin affiché à la sortie. On y trouve aussi les revues (passée, modifiée, annulée) et les événements obsolètes ignorés.
+- **Modifications** (serveur, logger `agent.interaction` / `agent.graph`) : revue ouverte et fermée, modification reçue, refusée (avec le texte en `DEBUG`) ou appliquée (branche et checkpoint de reprise).
 - **Fichier** : niveau `DEBUG` complet (prompts, README extraits, code généré, stdout/stderr complets) dans `projet_<id>/.agent/logs/run_<date>.log`, avec un lien `latest.log` vers le dernier run.
 - Chaque ligne est écrite sur disque immédiatement : **même si l'exécution est tuée (timeout, `kill -9`, crash), le log contient tout jusqu'à la dernière étape commencée.**
 - **Erreurs** : chaque erreur logue le fichier et la ligne de code en cause (traceback) et, s'il existe, le message d'erreur du terminal (stderr de la commande).
@@ -668,7 +738,8 @@ grep "terminé en" AI_Workspace/projet_1/.agent/logs/latest.log | sed -E 's/.*te
 
 ### Phase 6 — Interface
 
-- [ ] Séparer serveur et utilisateur
+- [x] Séparer serveur et utilisateur
+- [x] Permettre à l'utilisateur de modifier plan, commandes, code et recherches pendant l'exécution (client)
 - [ ] Permettre des conversations longues durées
 - [ ] permettre à l'IA d'interroger l'utilisateur sur la demande
 

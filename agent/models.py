@@ -190,6 +190,13 @@ class AgentState(TypedDict, total=False):
     tool_attempts: int
     tool_retry: bool
     tool_searches: dict[str, int]
+    # Code de l'outil Python en cours de test (checkpointé : un retour en
+    # arrière restaure le code de l'étape, voir agent/interaction.py).
+    tool_code: str | None
+    # Requêtes de la dernière recherche de paquets, et requêtes/outil imposés
+    # par l'utilisateur pour la prochaine recherche.
+    search_queries: list[str]
+    search_override: dict[str, Any] | None
     
     
     

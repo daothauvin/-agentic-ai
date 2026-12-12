@@ -147,7 +147,7 @@ class ToolSearchService:
     # 2. PACKAGE SEARCH
     # ==============================================================
 
-    def search_packages(self, tool_spec):
+    def search_packages(self, tool_spec, queries: list[str] | None = None):
         """
         Retourne les packages PyPI candidats, classés du plus au moins pertinent.
 
@@ -157,9 +157,17 @@ class ToolSearchService:
             5. normalisation des URLs + dédoublonnage ;
             4. filtre sur les métadonnées PyPI ;
             3. classement LLM sur nom + résumé.
+
+        Args:
+            tool_spec: Spécification de l'outil recherché.
+            queries: Requêtes à utiliser (ex. modifiées par l'utilisateur) ;
+                générées par le LLM (étape 1) si absentes.
         """
 
-        queries = self.build_package_search_queries(tool_spec)
+        if not queries:
+            queries = self.build_package_search_queries(tool_spec)
+        else:
+            logger.info("Requêtes de recherche imposées: %s", queries)
         results, hits = self.run_search_queries(queries)
 
         if self.config.search_name_guess:
